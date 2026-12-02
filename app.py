@@ -1,114 +1,157 @@
-import streamlit as st
-import google.generativeai as genai
+
 import os
+import streamlit as st
 from dotenv import load_dotenv
+from google import genai
+from google.genai import types
 
 # 1. Load environment variables
 load_dotenv()
 
-# 2. Set up Page Configuration
-st.set_page_config(page_title="AI Code Explainer", page_icon="🤖", layout="wide")
+# 2. Page configuration
+st.set_page_config(
+    page_title="AI Code Explainer",
+    page_icon="🤖",
+    layout="wide"
+)
 
-# 3. Securely Retrieve API Key
-# It checks both the local .env file and Streamlit Cloud Secrets
-api_key = os.getenv("GEMINI_API_KEY") or st.secrets.get("GEMINI_API_KEY")
+# 3. Retrieve API key
+try:
+    api_key = os.getenv("GEMINI_API_KEY") or st.secrets.get("GEMINI_API_KEY")
+except Exception:
+    api_key = os.getenv("GEMINI_API_KEY")
 
 if not api_key:
-    st.error("⚠️ Gemini API Key not found! Please check your .env file or Streamlit Secrets.")
+    st.error("Gemini API Key not found. Check your .env file or Streamlit Secrets.")
     st.stop()
 
+# 4. Initialize Gemini client
 try:
-    genai.configure(api_key=api_key)
+    client = genai.Client(api_key=api_key)
 except Exception as e:
-    st.error(f"Failed to configure Gemini: {e}")
+    st.error(f"Gemini initialization failed: {e}")
     st.stop()
 
-@st.cache_resource
-def get_available_models():
-    """Fetch and cache available models to improve performance."""
-    return [m.name for m in genai.list_models() if 'generateContent' in m.supported_generation_methods]
+# Use a text-generation model, never an audio-only TTS model.
+MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
 
-def explain_code_with_fallback(prompt, temperature):
-    """Tries multiple models to ensure the request succeeds even if specific models are unavailable."""
-    try:
-        available_models = get_available_models()
-    except Exception as e:
-        raise Exception(f"Failed to list models: {e}. This usually indicates an invalid or restricted API key.")
 
-    if not available_models:
-        raise Exception("The API call succeeded but returned no models. Check your Google AI Studio project settings.")
+def explain_code(prompt, temperature):
+    """Generate a text explanation using Gemini."""
 
-    # 2. Prioritize models in order of performance/cost
-    preferred_order = [
-        'models/gemini-1.5-flash', 
-        'models/gemini-1.5-pro', 
-        'models/gemini-pro',
-        'gemini-1.5-flash',
-        'gemini-pro'
-    ]
-    
-    # Create a list of models to try that actually exist in your account
-    models_to_try = [m for m in preferred_order if m in available_models or m.replace('models/', '') in available_models]
-    
-    if not models_to_try:
-        # Fallback to the first available model if none of our preferences are found
-        models_to_try = [available_models[0]] if available_models else []
-    
-    last_error = None
-    for model_name in models_to_try:
-        try:
-            model = genai.GenerativeModel(model_name=model_name)
-            response = model.generate_content(
-                prompt,
-                generation_config={"temperature": temperature}
-            )
-            return response.text
-        except Exception as e:
-            last_error = e
-            continue
-    raise Exception(f"All models failed. Last error: {last_error}")
+    response = client.models.generate_content(
+        model=MODEL_NAME,
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            temperature=temperature,
+            max_output_tokens=8192
+        )
+    )
 
-# 4. Main UI
+    explanation = response.text
+
+    if not explanation:
+        raise ValueError(
+            "Gemini returned an empty text response. Please try again."
+        )
+
+    return explanation
+
+
+# 5. Main UI
 st.title("🚀 Project 1: AI Code Explanation Tool")
 
-# Sidebar for settings
+# Sidebar settings
 with st.sidebar:
     st.header("Settings")
-    verbosity = st.select_slider("Explanation Verbosity", options=["Brief", "Standard", "Comprehensive"], value="Standard")
-    temperature = st.slider("Creativity (Temperature)", 0.0, 1.0, 0.3)
+
+    verbosity = st.select_slider(
+        "Explanation Verbosity",
+        options=["Brief", "Standard", "Comprehensive"],
+        value="Standard"
+    )
+
+    temperature = st.slider(
+        "Creativity (Temperature)",
+        0.0, 1.0, 0.3
+    )
+
     if st.button("Clear History"):
         st.rerun()
 
-st.markdown("### 🔍 Analyze & Understand Code\nSelect the programming language and paste your code snippet below to get a professional breakdown.")
+st.markdown(
+    "### 🔍 Analyze & Understand Code\n"
+    "Select the programming language and paste your code below."
+)
 
-languages = ["Python", "JavaScript", "Java", "C++", "C#", "Go", "Rust", "HTML/CSS", "SQL", "TypeScript", "Other"]
-selected_language = st.selectbox("Select Programming Language", languages, index=0)
+languages = [
+    "Python", "JavaScript", "Java", "C++", "C#",
+    "Go", "Rust", "HTML/CSS", "SQL", "TypeScript", "Other"
+]
 
-code_input = st.text_area("Enter your code here:", height=250, placeholder="def my_function():\n    return 'Hello World'")
+selected_language = st.selectbox(
+    "Select Programming Language",
+    languages,
+    index=0
+)
+
+code_input = st.text_area(
+    "Enter your code here:",
+    height=250,
+    placeholder="def my_function():\n    return 'Hello World'"
+)
 
 if st.button("Explain Code", type="primary"):
+
     if not code_input.strip():
-        st.warning("⚠️ Please provide a code snippet first.")
+        st.warning("Please provide a code snippet first.")
+
     else:
-        with st.spinner("Analyzing your code..."):
+        prompt = f"""
+You are an expert software engineer and programming instructor.
+
+Analyze the following {selected_language} code.
+
+Explanation depth: {verbosity}
+
+CODE:
+```{selected_language}
+{code_input}
+```
+
+Provide the following structured sections:
+
+### 1. 🪜 Step-by-Step Explanation
+Explain how the code executes, including important statements,
+functions, loops, and conditions.
+
+### 2. ⏳ Time and Space Complexity
+Explain the time and space complexity using Big O notation.
+If complexity cannot be determined precisely, explain your assumptions.
+
+### 3. 🚀 Suggested Improvements
+Suggest improvements for:
+- Code quality
+- Performance
+- Readability
+- Security
+- Best practices
+
+Use clear language, practical examples, and technically accurate explanations.
+"""
+
+        with st.spinner("Analyzing your code with Gemini..."):
+
             try:
-                # Enhanced prompt engineering
-                prompt = (
-                    "You are an expert software engineer. "
-                    f"Analyze this {selected_language} code snippet and provide a {verbosity} explanation.\n\n"
-                    f"Code:\n```\n{code_input}\n```\n\n"
-                    "Please include the following structured sections:\n"
-                    "### 1. 🪜 Step-by-Step Explanation\nProvide a detailed walkthrough of how the code executes line by line.\n\n"
-                    "### 2. ⏳ Time and Space Complexity\nAnalyze the performance using Big O notation.\n\n"
-                    "### 3. 🚀 Suggested Improvements\nProvide specific recommendations for better code quality, performance, or security."
-                )
-                
-                # Use the fallback logic
-                explanation = explain_code_with_fallback(prompt, temperature)
-                
+                explanation = explain_code(prompt, temperature)
+
                 st.divider()
                 st.subheader("💡 Code Analysis")
                 st.markdown(explanation)
-                
+
             except Exception as e:
-                st.error(f"An error occurred during generation: {e}")
+                st.error(f"Code generation failed: {e}")
+                st.info(
+                    "Check your API key, model availability, "
+                    "quota and network connection."
+                )

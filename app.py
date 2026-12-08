@@ -1,3 +1,4 @@
+
 import os
 import time
 import streamlit as st
@@ -8,9 +9,9 @@ from google import genai
 from google.genai import types
 
 
-# --------------------------------------------------
-# CONFIGURATION
-# --------------------------------------------------
+# ==================================================
+# 1. CONFIGURATION
+# ==================================================
 
 load_dotenv()
 
@@ -20,18 +21,22 @@ st.set_page_config(
     layout="wide"
 )
 
-MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
+REQUEST_TIMEOUT_MS = 45000
+MAX_RETRIES_PER_MODEL = 2
 
-REQUEST_TIMEOUT_MS = 45_000
-MAX_RETRIES = 3
+# Try the lightweight model first, then use the
+# full Flash model as a fallback.
+GEMINI_MODELS = [
+    "gemini-3.5-flash-lite",
+    "gemini-3.8-flash"
+]
 
 
-# --------------------------------------------------
-# API KEY CONFIGURATION
-# --------------------------------------------------
+# ==================================================
+# 2. API KEY
+# ==================================================
 
 def get_api_key():
-    """Load Gemini API key from environment or Streamlit Secrets."""
 
     api_key = os.getenv("GEMINI_API_KEY")
 
@@ -49,16 +54,18 @@ api_key = get_api_key()
 if not api_key:
     st.error(
         "Gemini API key not found. "
-        "Add GEMINI_API_KEY to Streamlit Secrets."
+        "Please configure GEMINI_API_KEY "
+        "in Streamlit Secrets."
     )
     st.stop()
 
 
-# --------------------------------------------------
-# GEMINI CLIENT
-# --------------------------------------------------
+# ==================================================
+# 3. GEMINI CLIENT
+# ==================================================
 
 try:
+
     client = genai.Client(
         api_key=api_key,
         http_options=types.HttpOptions(
@@ -67,108 +74,204 @@ try:
     )
 
 except Exception as e:
-    st.error(f"Gemini initialization failed: {e}")
+
+    st.error("Unable to initialize Gemini.")
+    st.code(str(e))
     st.stop()
 
 
-# --------------------------------------------------
-# GEMINI CODE EXPLANATION
-# --------------------------------------------------
+# ==================================================
+# 4. ERROR CLASSIFICATION
+# ==================================================
+
+def is_retryable_error(error):
+
+    message = str(error).lower()
+
+    retryable_codes = [
+        "429",
+        "500",
+        "502",
+        "503",
+        "504"
+    ]
+
+    retryable_messages = [
+        "unavailable",
+        "resource_exhausted",
+        "deadline exceeded",
+        "timed out",
+        "timeout",
+        "internal server error",
+        "overloaded"
+    ]
+
+    if isinstance(error, httpx.TimeoutException):
+        return True
+
+    status_code = getattr(error, "status_code", None)
+
+    if status_code in (429, 500, 502, 503, 504):
+        return True
+
+    if any(code in message for code in retryable_codes):
+        return True
+
+    if any(term in message for term in retryable_messages):
+        return True
+
+    return False
+
+
+# ==================================================
+# 5. GEMINI CODE EXPLANATION
+# ==================================================
 
 def explain_code(prompt, temperature):
-    """
-    Generate a code explanation using Gemini.
-    Retries temporary API failures and handles timeouts.
-    """
 
     last_error = None
 
-    for attempt in range(MAX_RETRIES):
+    for model_index, model_name in enumerate(GEMINI_MODELS):
 
-        try:
-            response = client.models.generate_content(
-                model=MODEL_NAME,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    temperature=temperature,
-                    max_output_tokens=4096
-                )
-            )
+        st.info(f"Using AI model: {model_name}")
 
-            explanation = response.text
+        for attempt in range(MAX_RETRIES_PER_MODEL):
 
-            if not explanation or not explanation.strip():
-                raise ValueError(
-                    "Gemini returned an empty response. "
-                    "Please try again."
+            try:
+
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        temperature=temperature,
+                        max_output_tokens=4096
+                    )
                 )
 
-            return explanation
+                explanation = response.text
 
-        except Exception as e:
+                if not explanation or not explanation.strip():
+                    raise ValueError(
+                        "Gemini returned an empty response."
+                    )
 
-            last_error = e
-            error_message = str(e).lower()
+                return explanation
 
-            retryable_statuses = (
-                "429",
-                "500",
-                "502",
-                "503",
-                "504",
-                "unavailable",
-                "resource_exhausted",
-                "deadline exceeded",
-                "timed out",
-                "timeout"
-            )
+            except Exception as error:
 
-            should_retry = any(
-                status in error_message
-                for status in retryable_statuses
-            ) or isinstance(e, httpx.TimeoutException)
+                last_error = error
 
-            if not should_retry:
-                raise
+                if not is_retryable_error(error):
+                    raise
 
-            if attempt < MAX_RETRIES - 1:
-                wait_time = 2 ** (attempt + 1)
+                # Retry the same model once.
+                if attempt < MAX_RETRIES_PER_MODEL - 1:
 
-                st.warning(
-                    f"Gemini is temporarily unavailable. "
-                    f"Retrying in {wait_time} seconds "
-                    f"({attempt + 2}/{MAX_RETRIES})..."
-                )
+                    wait_seconds = 3
 
-                time.sleep(wait_time)
+                    st.warning(
+                        f"{model_name} is temporarily unavailable. "
+                        f"Retrying in {wait_seconds} seconds..."
+                    )
+
+                    time.sleep(wait_seconds)
+
+                # If retries are exhausted, try the next model.
+                else:
+
+                    if model_index < len(GEMINI_MODELS) - 1:
+
+                        st.warning(
+                            f"{model_name} is unavailable. "
+                            "Switching to the fallback model..."
+                        )
 
     raise RuntimeError(
-        f"Gemini failed after {MAX_RETRIES} attempts. "
+        "All configured Gemini models failed. "
         f"Last error: {last_error}"
     )
 
 
-# --------------------------------------------------
-# MAIN APPLICATION
-# --------------------------------------------------
+# ==================================================
+# 6. PROMPT GENERATOR
+# ==================================================
+
+def build_prompt(language, source_code):
+
+    return f"""
+You are an expert software developer,
+programming instructor, and code reviewer.
+
+Analyze the following {language} code.
+
+Provide a clear, accurate, beginner-friendly explanation.
+
+Use the following structure:
+
+## 1. Code Overview
+Explain the purpose and functionality of the program.
+
+## 2. Step-by-Step Explanation
+Explain the code section by section.
+Describe important statements, functions and variables.
+
+## 3. Programming Concepts
+Explain the programming concepts and techniques used.
+
+## 4. Execution Flow
+Describe how the program executes in sequence.
+
+## 5. Expected Output
+Show the expected output when it can be determined.
+Explain how the output is produced.
+Do not invent output.
+
+## 6. Time and Space Complexity
+Explain complexity if applicable.
+Do not guess when it cannot be determined.
+
+## 7. Improvements and Suggestions
+Identify potential bugs, edge cases and improvements.
+
+Important instructions:
+- Preserve the original programming language.
+- Do not invent functions or variables.
+- Identify syntax and logical errors if present.
+- Use code examples where helpful.
+- Keep explanations understandable for beginners.
+
+PROGRAMMING LANGUAGE: {language}
+
+SOURCE CODE:
+
+```{language.lower()}
+{source_code}
+```
+"""
+
+
+# ==================================================
+# 7. APPLICATION HEADER
+# ==================================================
 
 st.title("🤖 AI Code Explainer")
 
 st.markdown(
     """
-    Understand code more easily with AI.
+    ### Understand code. Learn faster. Code smarter.
 
-    Enter your code, select its programming language,
-    and get a detailed explanation.
+    An AI-powered tool that explains programming code,
+    identifies potential issues and helps beginners
+    understand how programs work.
     """
 )
 
 st.divider()
 
 
-# --------------------------------------------------
-# INPUT SECTION
-# --------------------------------------------------
+# ==================================================
+# 8. INPUT SECTION
+# ==================================================
 
 col1, col2 = st.columns([2, 1])
 
@@ -207,76 +310,19 @@ with col2:
 code = st.text_area(
     "Paste Your Code Here",
     height=300,
-    placeholder="Enter your code here..."
+    placeholder="Paste your programming code here..."
 )
 
 
-# --------------------------------------------------
-# EXPLANATION PROMPT
-# --------------------------------------------------
-
-def build_prompt(language, source_code):
-
-    return f"""
-You are an expert software developer and programming instructor.
-
-Analyze the following {language} code and explain it clearly.
-
-Follow this structure:
-
-1. CODE OVERVIEW
-   - Explain what the program does.
-   - Identify its main purpose.
-
-2. STEP-BY-STEP EXPLANATION
-   - Explain the code section by section.
-   - Explain important statements and functions.
-   - Keep the explanation beginner-friendly.
-
-3. IMPORTANT CONCEPTS
-   - Explain the programming concepts used.
-   - Explain relevant data structures and algorithms.
-
-4. EXECUTION FLOW
-   - Describe how the program executes.
-   - Explain the order of operations.
-
-5. OUTPUT
-   - Show the expected output if it can be determined.
-   - Explain how the output is produced.
-
-6. TIME AND SPACE COMPLEXITY
-   - Include this only when meaningful.
-   - Explain your reasoning.
-
-7. IMPROVEMENTS
-   - Suggest meaningful improvements.
-   - Mention potential bugs or edge cases.
-
-Important:
-- Do not invent program output.
-- If the code has errors, identify them.
-- Preserve the original programming language.
-- Use code examples where useful.
-- Explain technical terms simply.
-
-CODE:
-
-```{language.lower()}
-{source_code}
-```
-"""
-
-
-# --------------------------------------------------
-# GENERATE EXPLANATION
-# --------------------------------------------------
+# ==================================================
+# 9. GENERATE EXPLANATION
+# ==================================================
 
 if st.button("🚀 Explain Code", type="primary"):
 
     if not code.strip():
 
-        st.warning("Please enter some code before proceeding.")
+        st.warning("Please enter some code first.")
 
     else:
 
@@ -288,7 +334,7 @@ if st.button("🚀 Explain Code", type="primary"):
         try:
 
             with st.spinner(
-                "Analyzing your code with Gemini..."
+                "Analyzing your code with AI..."
             ):
 
                 explanation = explain_code(
@@ -296,7 +342,9 @@ if st.button("🚀 Explain Code", type="primary"):
                     temperature
                 )
 
-            st.success("Code explanation generated successfully!")
+            st.success(
+                "Your code explanation is ready!"
+            )
 
             st.divider()
 
@@ -307,25 +355,25 @@ if st.button("🚀 Explain Code", type="primary"):
         except httpx.TimeoutException:
 
             st.error(
-                "The Gemini request timed out. "
-                "Please try again with shorter code."
+                "The request timed out. "
+                "Try again with shorter code."
             )
 
-        except Exception as e:
+        except Exception as error:
 
             st.error("Code generation failed.")
 
-            st.code(str(e))
+            st.code(str(error))
 
             st.info(
-                "Check your API key, model availability, "
-                "API quota and Streamlit logs."
+                "Check your API key, model access, "
+                "API quota and Streamlit application logs."
             )
 
 
-# --------------------------------------------------
-# FOOTER
-# --------------------------------------------------
+# ==================================================
+# 10. FOOTER
+# ==================================================
 
 st.divider()
 
